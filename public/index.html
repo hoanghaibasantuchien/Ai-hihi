@@ -30,7 +30,9 @@ const chat = document.getElementById('chat');
 const form = document.getElementById('form');
 const input = document.getElementById('input');
 const send = document.getElementById('send');
-let parentId = null, busy = false;
+let parentId = null;
+let chatSessionId = null;
+let busy = false;
 
 function add(role, text = '') {
   const d = document.createElement('div');
@@ -42,45 +44,66 @@ function add(role, text = '') {
 }
 
 async function ask(message) {
-  busy = true; send.disabled = true;
+  busy = true;
+  send.disabled = true;
   add('user', message);
   const bot = add('bot', '...');
   let buf = '';
+  let rawShown = false;
+
   try {
     const res = await fetch('/api/chat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message, parentId }),
+      body: JSON.stringify({ message, parentId, chatSessionId }),
     });
+
     if (!res.ok) {
-      bot.textContent = `HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`;
+      bot.textContent = `HTTP ${res.status}: ${(await res.text()).slice(0, 400)}`;
     } else {
       const reader = res.body.getReader();
       const dec = new TextDecoder();
       let rest = '';
+
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         rest += dec.decode(value, { stream: true });
         const parts = rest.split('\n\n');
         rest = parts.pop();
+
         for (const p of parts) {
           const line = p.trim();
           if (!line.startsWith('data: ')) continue;
           try {
             const j = JSON.parse(line.slice(6));
-            if (j.delta) { buf += j.delta; bot.textContent = buf; chat.scrollTop = chat.scrollHeight; }
+            if (j.delta) {
+              buf += j.delta;
+              bot.textContent = buf;
+              chat.scrollTop = chat.scrollHeight;
+            }
             if (j.id) parentId = j.id;
+            if (j.sessionId) chatSessionId = j.sessionId;
+            if (j.raw && !rawShown && !buf) {
+              rawShown = true;
+              bot.textContent = '[RAW] ' + j.raw;
+            }
             if (j.error) bot.textContent = 'Lỗi: ' + j.error;
           } catch {}
         }
       }
-      if (!buf && !bot.textContent.startsWith('Lỗi')) bot.textContent = '(trống)';
+
+      if (!buf && !rawShown && !bot.textContent.startsWith('Lỗi')) {
+        bot.textContent = '(trống — không có delta trả về)';
+      }
     }
   } catch (e) {
     bot.textContent = 'Lỗi mạng: ' + e.message;
   }
-  busy = false; send.disabled = false; input.focus();
+
+  busy = false;
+  send.disabled = false;
+  input.focus();
 }
 
 form.addEventListener('submit', e => {
@@ -93,7 +116,10 @@ form.addEventListener('submit', e => {
 });
 
 input.addEventListener('keydown', e => {
-  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); form.dispatchEvent(new Event('submit')); }
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    form.dispatchEvent(new Event('submit'));
+  }
 });
 </script>
 </body>
