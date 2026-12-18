@@ -7,42 +7,20 @@ export default async function handler(req) {
     'Access-Control-Allow-Headers': 'Content-Type',
   };
 
-  if (req.method === 'OPTIONS') {
-    return new Response(null, { status: 204, headers: cors });
-  }
+  if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
   if (req.method !== 'POST') {
-    return new Response(JSON.stringify({ error: 'POST only' }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json', ...cors },
-    });
+    return new Response(JSON.stringify({ error: 'POST only' }), { status: 200, headers: { 'Content-Type': 'application/json', ...cors } });
   }
 
   try {
     let data;
-    try {
-      data = await req.json();
-    } catch {
-      return new Response(JSON.stringify({ error: 'Invalid JSON body' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json', ...cors },
-      });
-    }
+    try { data = await req.json(); } catch { return new Response(JSON.stringify({ error: 'Invalid JSON' }), { status: 200, headers: { 'Content-Type': 'application/json', ...cors } }); }
 
-    const { message, parentId } = data;
-    if (!message) {
-      return new Response(JSON.stringify({ error: 'Empty message' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json', ...cors },
-      });
-    }
+    const { message, parentId, chatSessionId } = data;
+    if (!message) return new Response(JSON.stringify({ error: 'Empty message' }), { status: 200, headers: { 'Content-Type': 'application/json', ...cors } });
 
     const token = process.env.DEEPSEEK_TOKEN;
-    if (!token) {
-      return new Response(JSON.stringify({ error: 'DEEPSEEK_TOKEN not set in env' }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json', ...cors },
-      });
-    }
+    if (!token) return new Response(JSON.stringify({ error: 'DEEPSEEK_TOKEN missing' }), { status: 200, headers: { 'Content-Type': 'application/json', ...cors } });
 
     const upstream = await fetch('https://chat.deepseek.com/api/v0/chat/completion', {
       method: 'POST',
@@ -51,12 +29,12 @@ export default async function handler(req) {
         'Content-Type': 'application/json',
         'x-client-platform': 'web',
         'x-client-version': '1.5.0',
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36',
         'Referer': 'https://chat.deepseek.com/',
         'Origin': 'https://chat.deepseek.com',
       },
       body: JSON.stringify({
-        chat_session_id: null,
+        chat_session_id: chatSessionId || null,
         parent_message_id: parentId || null,
         prompt: message,
         ref_file_ids: [],
@@ -66,13 +44,8 @@ export default async function handler(req) {
     });
 
     if (!upstream.ok) {
-      const errText = await upstream.text();
-      return new Response(JSON.stringify({
-        error: `Upstream ${upstream.status}: ${errText.slice(0, 300)}`,
-      }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json', ...cors },
-      });
+      const t = await upstream.text();
+      return new Response(JSON.stringify({ error: `Upstream ${upstream.status}: ${t.slice(0, 400)}` }), { status: 200, headers: { 'Content-Type': 'application/json', ...cors } });
     }
 
     const encoder = new TextEncoder();
@@ -80,9 +53,10 @@ export default async function handler(req) {
 
     const stream = new ReadableStream({
       async start(controller) {
+        const reader = upstream.body.getReader();
+        let buffer = '';
+        let sawAny = false;
         try {
-          const reader = upstream.body.getReader();
-          let buffer = '';
           while (true) {
             const { done, value } = await reader.read();
             if (done) break;
@@ -93,20 +67,30 @@ export default async function handler(req) {
               if (!line.startsWith('data: ')) continue;
               const raw = line.slice(6).trim();
               if (!raw || raw === '[DONE]') continue;
-              try {
-                const j = JSON.parse(raw);
-                const delta = j.choices?.[0]?.delta?.content
-                  || j.choices?.[0]?.message?.content
-                  || j.v?.content
-                  || j.content;
-                const id = j.response_message_id || j.message_id || j.chat_message_id;
-                if (typeof delta === 'string' && delta.length > 0) {
-                  controller.enqueue(encoder.encode(`data: ${JSON.stringify({ delta })}\n\n`));
-                }
-                if (id) {
-                  controller.enqueue(encoder.encode(`data: ${JSON.stringify({ id })}\n\n`));
-                }
-              } catch {}
+              sawAny = true;
+              let j;
+              try { j = JSON.parse(raw); } catch { continue; }
+
+              // DeepSeek có thể trả {"p":"response/content","v":"text"}
+              let delta = null;
+              if (typeof j.v === 'string' && (j.p === 'response/content' || j.p === 'response/thinking_content')) {
+                delta = j.v;
+              } else if (j.choices?.[0]?.delta?.content) {
+                delta = j.choices[0].delta.content;
+              } else if (typeof j.content === 'string') {
+                delta = j.content;
+              }
+
+              const sid = j.chat_session_id || j.session_id || data.chatSessionId;
+              if (sid) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ sessionId: sid })}\n\n`));
+              const mid = j.response_message_id || j.message_id || j.chat_message_id;
+              if (mid) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ id: mid })}\n\n`));
+              if (delta) controller.enqueue(encoder.encode(`data: ${JSON.stringify({ delta })}\n\n`));
+
+              // Nếu gặp cấu trúc lạ, gửi raw cho client debug
+              if (!delta && !sid && !mid && sawAny) {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ raw: raw.slice(0, 200) })}\n\n`));
+              }
             }
           }
           controller.enqueue(encoder.encode(`data: {"done":true}\n\n`));
@@ -119,17 +103,9 @@ export default async function handler(req) {
     });
 
     return new Response(stream, {
-      headers: {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive',
-        ...cors,
-      },
+      headers: { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', ...cors },
     });
   } catch (e) {
-    return new Response(JSON.stringify({ error: e.message, stack: e.stack }), {
-      status: 200,
-      headers: { 'Content-Type': 'application/json', ...cors },
-    });
+    return new Response(JSON.stringify({ error: e.message, stack: e.stack }), { status: 200, headers: { 'Content-Type': 'application/json', ...cors } });
   }
 }
