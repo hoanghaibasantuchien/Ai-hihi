@@ -1,15 +1,50 @@
 export const config = { runtime: 'edge' };
 
 export default async function handler(req) {
-  if (req.method !== 'POST') return new Response('Method not allowed', { status: 405 });
+  const cors = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+  };
 
-  const { message, parentId } = await req.json();
-  if (!message) return new Response(JSON.stringify({ error: 'empty' }), { status: 400 });
-
-  const token = process.env.DEEPSEEK_TOKEN;
+  if (req.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: cors });
+  }
+  if (req.method !== 'POST') {
+    return new Response(JSON.stringify({ error: 'POST only' }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', ...cors },
+    });
+  }
 
   try {
-    const r = await fetch('https://chat.deepseek.com/api/v0/chat/completion', {
+    let data;
+    try {
+      data = await req.json();
+    } catch {
+      return new Response(JSON.stringify({ error: 'Invalid JSON body' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', ...cors },
+      });
+    }
+
+    const { message, parentId } = data;
+    if (!message) {
+      return new Response(JSON.stringify({ error: 'Empty message' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', ...cors },
+      });
+    }
+
+    const token = process.env.DEEPSEEK_TOKEN;
+    if (!token) {
+      return new Response(JSON.stringify({ error: 'DEEPSEEK_TOKEN not set in env' }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json', ...cors },
+      });
+    }
+
+    const upstream = await fetch('https://chat.deepseek.com/api/v0/chat/completion', {
       method: 'POST',
       headers: {
         'Authorization': `Bearer ${token}`,
@@ -30,45 +65,56 @@ export default async function handler(req) {
       }),
     });
 
-    if (!r.ok) {
-      const t = await r.text();
-      return new Response(JSON.stringify({ error: `Upstream ${r.status}: ${t.slice(0, 300)}` }), {
+    if (!upstream.ok) {
+      const errText = await upstream.text();
+      return new Response(JSON.stringify({
+        error: `Upstream ${upstream.status}: ${errText.slice(0, 300)}`,
+      }), {
         status: 200,
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...cors },
       });
     }
 
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder();
+
     const stream = new ReadableStream({
       async start(controller) {
-        const reader = r.body.getReader();
-        const dec = new TextDecoder();
-        const enc = new TextEncoder();
-        let buf = '';
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buf += dec.decode(value, { stream: true });
-          const lines = buf.split('\n');
-          buf = lines.pop();
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue;
-            const raw = line.slice(6).trim();
-            if (!raw || raw === '[DONE]') continue;
-            try {
-              const j = JSON.parse(raw);
-              const delta = j.choices?.[0]?.delta?.content;
-              const id = j.response_message_id || j.message_id || j.chat_message_id;
-              if (delta) {
-                controller.enqueue(enc.encode(`data: ${JSON.stringify({ delta })}\n\n`));
-              }
-              if (id) {
-                controller.enqueue(enc.encode(`data: ${JSON.stringify({ id })}\n\n`));
-              }
-            } catch {}
+        try {
+          const reader = upstream.body.getReader();
+          let buffer = '';
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop();
+            for (const line of lines) {
+              if (!line.startsWith('data: ')) continue;
+              const raw = line.slice(6).trim();
+              if (!raw || raw === '[DONE]') continue;
+              try {
+                const j = JSON.parse(raw);
+                const delta = j.choices?.[0]?.delta?.content
+                  || j.choices?.[0]?.message?.content
+                  || j.v?.content
+                  || j.content;
+                const id = j.response_message_id || j.message_id || j.chat_message_id;
+                if (typeof delta === 'string' && delta.length > 0) {
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify({ delta })}\n\n`));
+                }
+                if (id) {
+                  controller.enqueue(encoder.encode(`data: ${JSON.stringify({ id })}\n\n`));
+                }
+              } catch {}
+            }
           }
+          controller.enqueue(encoder.encode(`data: {"done":true}\n\n`));
+        } catch (e) {
+          controller.enqueue(encoder.encode(`data: ${JSON.stringify({ error: e.message })}\n\n`));
+        } finally {
+          controller.close();
         }
-        controller.enqueue(enc.encode(`data: {"done":true}\n\n`));
-        controller.close();
       },
     });
 
@@ -77,9 +123,13 @@ export default async function handler(req) {
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache',
         'Connection': 'keep-alive',
+        ...cors,
       },
     });
   } catch (e) {
-    return new Response(JSON.stringify({ error: e.message }), { status: 200 });
+    return new Response(JSON.stringify({ error: e.message, stack: e.stack }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json', ...cors },
+    });
   }
 }
