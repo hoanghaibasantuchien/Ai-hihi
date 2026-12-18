@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AI Chat</title>
+<title>DeepSeek Chat</title>
 <style>
   * { box-sizing: border-box; }
   body { margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0e0e10; color:#eaeaea; height:100vh; display:flex; flex-direction:column; }
@@ -19,7 +19,7 @@
 </style>
 </head>
 <body>
-<header>AI Chat</header>
+<header>DeepSeek Chat</header>
 <div id="chat"></div>
 <form id="form">
   <textarea id="input" placeholder="Nhắn gì đó..."></textarea>
@@ -30,8 +30,7 @@ const chat = document.getElementById('chat');
 const form = document.getElementById('form');
 const input = document.getElementById('input');
 const send = document.getElementById('send');
-let parentId = null;
-let busy = false;
+let parentId = null, busy = false;
 
 function add(role, text = '') {
   const d = document.createElement('div');
@@ -47,32 +46,40 @@ async function ask(message) {
   add('user', message);
   const bot = add('bot', '...');
   let buf = '';
-  const res = await fetch('/api/chat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ message, parentId }),
-  });
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let rest = '';
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    rest += dec.decode(value, { stream: true });
-    const parts = rest.split('\n\n');
-    rest = parts.pop();
-    for (const p of parts) {
-      const line = p.trim();
-      if (!line.startsWith('data: ')) continue;
-      try {
-        const j = JSON.parse(line.slice(6));
-        if (j.delta) { buf += j.delta; bot.textContent = buf; chat.scrollTop = chat.scrollHeight; }
-        if (j.id) parentId = j.id;
-        if (j.error) bot.textContent = 'Lỗi: ' + j.error;
-      } catch {}
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message, parentId }),
+    });
+    if (!res.ok) {
+      bot.textContent = `HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`;
+    } else {
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let rest = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        rest += dec.decode(value, { stream: true });
+        const parts = rest.split('\n\n');
+        rest = parts.pop();
+        for (const p of parts) {
+          const line = p.trim();
+          if (!line.startsWith('data: ')) continue;
+          try {
+            const j = JSON.parse(line.slice(6));
+            if (j.delta) { buf += j.delta; bot.textContent = buf; chat.scrollTop = chat.scrollHeight; }
+            if (j.id) parentId = j.id;
+            if (j.error) bot.textContent = 'Lỗi: ' + j.error;
+          } catch {}
+        }
+      }
+      if (!buf && !bot.textContent.startsWith('Lỗi')) bot.textContent = '(trống)';
     }
+  } catch (e) {
+    bot.textContent = 'Lỗi mạng: ' + e.message;
   }
-  if (!buf) bot.textContent = '...';
   busy = false; send.disabled = false; input.focus();
 }
 
